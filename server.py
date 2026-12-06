@@ -5,6 +5,7 @@ import argparse
 import selectors
 import socket
 import sys
+import time
 from dataclasses import dataclass, field
 
 from src.game import GameState, MoveError
@@ -20,6 +21,8 @@ from src.protocol import (
     validate_envelope,
     validate_move,
 )
+
+RECONNECT_SECONDS = 60
 
 
 def valid_port(value):
@@ -53,9 +56,15 @@ class Client:
     address: tuple
     reader: NDJSONBuffer = field(default_factory=NDJSONBuffer)
     output: bytearray = field(default_factory=bytearray)
-    alias: str | None = None
     player_id: str | None = None
     closing: bool = False
+
+
+@dataclass
+class Player:
+    alias: str
+    client: Client | None
+    reconnect_by: float | None = None
 
 
 class GameServer:
@@ -86,7 +95,9 @@ class GameServer:
         self.log(f"Waiting for Player 1 ({self.game_id})")
         try:
             while self.running:
-                for key, mask in self.selector.select(timeout=1):
+                ready = self.selector.select(timeout=1)
+                self.expire_reconnects()
+                for key, mask in ready:
                     if key.fileobj is self.listener:
                         self.accept_clients()
                     else:
@@ -103,10 +114,30 @@ class GameServer:
             except BlockingIOError:
                 return
             sock.setblocking(False)
+            self.watch_connection(sock)
             client = Client(sock, address)
             self.clients[sock] = client
             self.selector.register(sock, selectors.EVENT_READ, client)
             self.log(f"TCP connection from {address[0]}:{address[1]}")
+
+    @staticmethod
+    def watch_connection(sock):
+        """Let TCP detect a silent peer even while players are thinking."""
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        for name, value in (
+            ("TCP_KEEPIDLE", 15),
+            ("TCP_KEEPALIVE", 15),
+            ("TCP_KEEPINTVL", 5),
+            ("TCP_KEEPCNT", 3),
+            ("TCP_USER_TIMEOUT", 30000),
+        ):
+            option = getattr(socket, name, None)
+            if option is not None:
+                try:
+                    sock.setsockopt(socket.IPPROTO_TCP, option, value)
+                except OSError:
+                    # Some systems expose a constant but reject the option.
+                    pass
 
     def service_client(self, client, mask):
         if client.sock not in self.clients:
@@ -122,12 +153,12 @@ class GameServer:
                 data = client.sock.recv(4096)
             except BlockingIOError:
                 return
-            except OSError:
-                self.disconnect_client(client, "CONNECTION_LOST")
+            except OSError as error:
+                self.disconnect_client(client, "CONNECTION_LOST", type(error).__name__)
                 return
 
             if not data:
-                self.disconnect_client(client, "CONNECTION_LOST")
+                self.disconnect_client(client, "CONNECTION_LOST", "TCP EOF")
                 return
 
             for item in client.reader.feed(data):
@@ -153,8 +184,8 @@ class GameServer:
             sent = client.sock.send(client.output)
         except BlockingIOError:
             return
-        except OSError:
-            self.disconnect_client(client, "CONNECTION_LOST")
+        except OSError as error:
+            self.disconnect_client(client, "CONNECTION_LOST", type(error).__name__)
             return
         if sent == 0:
             self.disconnect_client(client, "CONNECTION_LOST")
@@ -198,22 +229,27 @@ class GameServer:
             self.send_validation_error(client, error)
             return
 
+        self.expire_reconnects()
+        for player_id, player in self.players.items():
+            if player.alias == alias and player.reconnect_by is not None:
+                self.resume_player(client, player_id)
+                return
+
         if len(self.players) == 2:
             self.send_error(
                 client,
                 "SERVER_FULL",
-                "Two players are already connected",
+                "Both player slots are already assigned",
                 False,
             )
             return
         if any(player.alias == alias for player in self.players.values()):
-            self.send_error(client, "INVALID_PAYLOAD", "That name is in use")
+            self.send_error(client, "INVALID_PAYLOAD", "That name is in use", False)
             return
 
         player_id = "Player_1" if not self.players else "Player_2"
-        client.alias = alias
         client.player_id = player_id
-        self.players[player_id] = client
+        self.players[player_id] = Player(alias, client)
         self.score_row(alias)
         self.log(f"{player_id} joined as {alias}")
 
@@ -252,6 +288,47 @@ class GameServer:
         )
         self.log(f"{self.game.game_id} started; Player_1 moves first")
 
+    def game_snapshot(self):
+        return {
+            "board": list(self.game.board),
+            "active_player": self.game.active_player,
+            "scores": {
+                player_id: {"alias": player.alias, **self.scores[player.alias]}
+                for player_id, player in self.players.items()
+            },
+        }
+
+    def resume_player(self, client, player_id):
+        player = self.players[player_id]
+        client.player_id = player_id
+        player.client = client
+        player.reconnect_by = None
+        snapshot = self.game_snapshot()
+        snapshot["waiting_for"] = [
+            slot for slot, player in self.players.items()
+            if player.reconnect_by is not None
+        ]
+        self.game.state = "PAUSED" if snapshot["waiting_for"] else "PLAYER_TURN"
+        for slot, player in self.players.items():
+            if player.client:
+                self.queue(
+                    player.client,
+                    {
+                        "version": 1,
+                        "msg_type": "STATE_RESUME",
+                        "game_id": self.game.game_id,
+                        "player_id": slot,
+                        "sequence": self.game.sequence,
+                        "payload": snapshot,
+                        "timestamp": unix_time(),
+                    },
+                )
+        self.log(
+            f"STATE_RESUME {self.game.game_id} for {player_id}; "
+            f"move={self.game.sequence}, turn={self.game.active_player}, "
+            f"board={snapshot['board']}, scores={snapshot['scores']}"
+        )
+
     def play_move(self, client, message):
         try:
             cell = validate_move(message)
@@ -267,6 +344,9 @@ class GameServer:
             return
         if message["player_id"] != client.player_id:
             self.send_error(client, "INVALID_PAYLOAD", "Wrong player_id")
+            return
+        if self.game.state == "PAUSED":
+            self.send_error(client, "GAME_PAUSED", "Waiting for reconnect")
             return
 
         try:
@@ -321,40 +401,76 @@ class GameServer:
         self.disconnect_client(client, "PLAYER_QUIT")
 
     def finish_game(self, result, winner, reason):
+        self.game.state = "GAME_OVER"
+        self.game.active_player = None
         self.record_scores(result, winner)
+        for player_id, player in list(self.players.items()):
+            if player.client is None:
+                del self.players[player_id]
         message = self.game_over_message(result, winner, reason)
         self.broadcast(message)
         self.log(f"GAME_OVER {result}; winner={winner}")
-        for client in list(self.players.values()):
+        for player in list(self.players.values()):
+            client = player.client
             client.closing = True
             self.update_events(client)
 
-    def disconnect_client(self, client, reason):
+    def disconnect_client(self, client, reason, detail=None):
         if client.sock not in self.clients:
             return
         player_id = client.player_id
-        self.log(f"Disconnected {player_id or client.address}: {reason}")
+        self.log(f"Disconnected {player_id or client.address}: {detail or reason}")
+        if not player_id or not self.game or self.game.state == "GAME_OVER":
+            self.close_client(client)
+            return
 
-        opponent_id = None
-        if player_id == "Player_1":
-            opponent_id = "Player_2"
-        elif player_id == "Player_2":
-            opponent_id = "Player_1"
-        opponent = self.players.get(opponent_id)
+        player = self.players[player_id]
+        player.client = None
+        self.close_client(client, keep_slot=True)
+        if reason == "PLAYER_QUIT":
+            self.end_disconnected_game(player_id, reason)
+            return
 
-        if self.game and self.game.state == "PLAYER_TURN" and opponent:
-            self.game.state = "GAME_OVER"
-            self.game.active_player = None
-            self.record_scores("FORFEIT", opponent_id)
-            self.queue(
-                opponent,
-                self.game_over_message("FORFEIT", opponent_id, reason),
-            )
-            opponent.closing = True
-            self.update_events(opponent)
-            self.log(f"GAME_OVER FORFEIT; winner={opponent_id}")
+        self.game.state = "PAUSED"
+        player.reconnect_by = time.monotonic() + RECONNECT_SECONDS
+        snapshot = self.game_snapshot()
+        self.log(
+            f"{player_id} TEMPORARILY_DISCONNECTED for {RECONNECT_SECONDS}s; "
+            f"saved {self.game.game_id} move={self.game.sequence}, "
+            f"turn={self.game.active_player}, board={snapshot['board']}, "
+            f"scores={snapshot['scores']}"
+        )
+        self.broadcast(
+            {
+                "version": 1,
+                "msg_type": "STATE_PAUSED",
+                "game_id": self.game.game_id,
+                "sequence": self.game.sequence,
+                "payload": {
+                    "player_id": player_id,
+                    "alias": player.alias,
+                    "grace_seconds": RECONNECT_SECONDS,
+                },
+                "timestamp": unix_time(),
+            }
+        )
 
-        self.close_client(client)
+    def expire_reconnects(self):
+        now = time.monotonic()
+        for player_id, player in self.players.items():
+            if player.reconnect_by is not None and now >= player.reconnect_by:
+                self.log(f"{player_id} reconnect window expired")
+                self.end_disconnected_game(player_id, "RECONNECT_TIMEOUT")
+                return
+
+    def end_disconnected_game(self, player_id, reason):
+        opponent_id = "Player_2" if player_id == "Player_1" else "Player_1"
+        if self.players[opponent_id].client is not None:
+            self.finish_game("FORFEIT", opponent_id, reason)
+        else:
+            self.log(f"{self.game.game_id} abandoned; both players disconnected")
+            self.players.clear()
+            self.reset_game()
 
     def send_validation_error(self, client, error):
         self.send_error(client, error.code, error.message, error.recoverable)
@@ -374,10 +490,9 @@ class GameServer:
     def broadcast(self, message):
         """Serialize once, then give the same frame to both clients."""
         frame = encode_message(message)
-        for player_id in ("Player_1", "Player_2"):
-            client = self.players.get(player_id)
-            if client:
-                self.queue_frame(client, frame)
+        for player in list(self.players.values()):
+            if player.client:
+                self.queue_frame(player.client, frame)
 
     def queue(self, client, message):
         self.queue_frame(client, encode_message(message))
@@ -398,14 +513,14 @@ class GameServer:
         if client.output:
             events |= selectors.EVENT_WRITE
         if events == 0:
-            self.close_client(client)
+            self.disconnect_client(client, "CONNECTION_LOST")
             return
         try:
             self.selector.modify(client.sock, events, client)
         except (KeyError, OSError):
-            self.close_client(client)
+            self.disconnect_client(client, "CONNECTION_LOST")
 
-    def close_client(self, client, reset=True):
+    def close_client(self, client, keep_slot=False, reset=True):
         if client.sock not in self.clients:
             return
         try:
@@ -413,13 +528,16 @@ class GameServer:
         except (KeyError, OSError):
             pass
         self.clients.pop(client.sock, None)
-        if client.player_id:
+        if client.player_id and not keep_slot:
             self.players.pop(client.player_id, None)
         client.sock.close()
         if reset and client.player_id and not self.players:
-            self.game = None
-            self.game_number += 1
-            self.log(f"Waiting for Player 1 ({self.game_id})")
+            self.reset_game()
+
+    def reset_game(self):
+        self.game = None
+        self.game_number += 1
+        self.log(f"Waiting for Player 1 ({self.game_id})")
 
     def record_scores(self, result, winner):
         if self.game is None or self.game.scores_recorded:

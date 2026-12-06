@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -73,6 +74,88 @@ def unused_port() -> int:
 
 
 class MultiplayerIntegrationTests(unittest.TestCase):
+    def test_reset_resumes_same_board_score_and_turn(self) -> None:
+        port = unused_port()
+        process = subprocess.Popen(
+            [sys.executable, "server.py", "-p", str(port)],
+            cwd=PROJECT_ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        self.addCleanup(process.stdout.close)
+        self.addCleanup(process.wait, 3)
+        self.addCleanup(process.terminate)
+        self._wait_for_server(process)
+
+        def connect(alias):
+            peer = WireClient(port, alias)
+            self.addCleanup(peer.close)
+            return peer
+
+        first = connect("Alice")
+        first.receive()
+        second = connect("Bob")
+        game_id = first.receive()["game_id"]
+        second.receive()
+
+        # Give Alice a point, then start a second match with the same aliases.
+        second.send(
+            {
+                "version": 1,
+                "msg_type": "DISCONNECT",
+                "game_id": game_id,
+                "player_id": "Player_2",
+                "payload": {"reason": "QUIT"},
+                "timestamp": unix_time(),
+            }
+        )
+        self.assertEqual(first.receive()["payload"]["winner"], "Player_1")
+        self.assertEqual(first.sock.recv(4096), b"")
+
+        first = connect("Alice")
+        first.receive()
+        second = connect("Bob")
+        game_id = first.receive()["game_id"]
+        second.receive()
+        first.move(game_id, "Player_1", 1)
+        before = first.receive()
+        self.assertEqual(second.receive(), before)
+
+        # Zero linger triggers a TCP reset without sending DISCONNECT.
+        first.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        first.close()
+        paused = second.receive()
+        self.assertEqual(paused["msg_type"], "STATE_PAUSED")
+        self.assertEqual(paused["payload"]["grace_seconds"], 60)
+        second.move(game_id, "Player_2", 4)
+        self.assertEqual(second.receive()["payload"]["code"], "GAME_PAUSED")
+
+        stranger = connect("Carol")
+        self.assertEqual(stranger.receive()["payload"]["code"], "SERVER_FULL")
+        first = connect("Alice")
+        restored_one = first.receive()
+        restored_two = second.receive()
+        self.assertEqual(restored_one["msg_type"], "STATE_RESUME")
+        self.assertEqual(restored_two["msg_type"], "STATE_RESUME")
+        self.assertEqual(restored_one["player_id"], "Player_1")
+        self.assertEqual(restored_two["player_id"], "Player_2")
+        self.assertEqual(restored_one["game_id"], game_id)
+        self.assertEqual(restored_one["sequence"], before["sequence"])
+        snapshot = restored_one["payload"]
+        self.assertEqual(snapshot, restored_two["payload"])
+        self.assertEqual(snapshot["board"], before["payload"]["board"])
+        self.assertEqual(snapshot["active_player"], "Player_2")
+        self.assertEqual(snapshot["scores"]["Player_1"]["wins"], 1)
+        self.assertEqual(snapshot["waiting_for"], [])
+
+        second.move(game_id, "Player_2", 4)
+        continued = first.receive()
+        self.assertEqual(continued, second.receive())
+        self.assertEqual(continued["sequence"], 2)
+        self.assertEqual(continued["payload"]["board"][3], "O")
+
     def test_two_clients_complete_five_turn_game(self) -> None:
         port = unused_port()
         process = subprocess.Popen(

@@ -2,7 +2,9 @@
 """Command-line client for the network Tic-Tac-Toe game."""
 
 import argparse
+import select
 import socket
+import sys
 
 from src.protocol import (
     NDJSONBuffer,
@@ -52,17 +54,19 @@ class GameClient:
         self.alias = alias
         self.sock = None
         self.reader = NDJSONBuffer()
-        self.pending = []
         self.game_id = None
         self.player_id = None
         self.board = [None] * 9
         self.active_player = None
         self.sequence = -1
+        self.paused = False
+        self.can_move = False
         self.done = False
+        self.interactive = sys.stdin.isatty() and sys.platform != "win32"
 
     def connect(self):
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.sock.connect((self.server_ip, self.port))
+        self.sock = socket.create_connection((self.server_ip, self.port), timeout=5)
+        self.sock.settimeout(None)
         self.send(
             {
                 "version": 1,
@@ -75,7 +79,22 @@ class GameClient:
 
     def play(self):
         while not self.done:
-            message = self.receive()
+            inputs = [self.sock]
+            if self.interactive and self.can_move:
+                inputs.append(sys.stdin)
+            ready, _, _ = select.select(inputs, [], [])
+            if self.sock in ready:
+                self.read_messages()
+            elif self.can_move:
+                self.ask_for_move()
+
+    def read_messages(self):
+        data = self.sock.recv(4096)
+        if not data:
+            raise ConnectionError("server closed the connection")
+        for message in self.reader.feed(data):
+            if isinstance(message, ProtocolViolation):
+                raise ConnectionError(message.message)
             kind = message.get("msg_type")
 
             if kind == "LOBBY_WAIT":
@@ -113,13 +132,40 @@ class GameClient:
                 self.show_board()
                 self.check_turn()
 
+            elif kind == "STATE_PAUSED":
+                self.paused = True
+                self.can_move = False
+                data = message["payload"]
+                print(
+                    f"\nSTATE_PAUSED: {data['alias']} disconnected. "
+                    f"Waiting up to {data['grace_seconds']}s for reconnect."
+                )
+
+            elif kind == "STATE_RESUME":
+                self.game_id = message["game_id"]
+                self.player_id = message["player_id"]
+                self.sequence = message["sequence"]
+                data = message["payload"]
+                self.board = data["board"]
+                self.active_player = data["active_player"]
+                self.paused = bool(data["waiting_for"])
+                print(
+                    f"\nSTATE_RESUME: {self.game_id}, {self.player_id}, "
+                    f"move {self.sequence}, next turn {self.active_player}"
+                )
+                self.show_board()
+                self.show_scores(data["scores"].values())
+                self.check_turn()
+
             elif kind == "ERROR":
                 data = message["payload"]
                 print(f"[ERROR] {data['code']}: {data['message']}")
                 if not data["recoverable"]:
                     self.done = True
-                elif self.active_player == self.player_id:
-                    self.ask_for_move()
+                elif self.player_id:
+                    self.check_turn()
+                else:
+                    self.done = True
 
             elif kind == "GAME_OVER":
                 self.show_game_over(message)
@@ -127,65 +173,69 @@ class GameClient:
 
             else:
                 raise ConnectionError(f"unexpected server message: {kind}")
-
-    def receive(self):
-        if self.pending:
-            return self.pending.pop(0)
-        while True:
-            data = self.sock.recv(4096)
-            if not data:
-                raise ConnectionError("server closed the connection")
-            for item in self.reader.feed(data):
-                if isinstance(item, ProtocolViolation):
-                    raise ConnectionError(item.message)
-                self.pending.append(item)
-            if self.pending:
-                return self.pending.pop(0)
+            if self.done:
+                return
 
     def send(self, message):
         self.sock.sendall(encode_message(message))
 
     def check_turn(self):
+        self.can_move = False
+        if self.paused:
+            print("Waiting for reconnect...")
+            return
         if self.active_player == self.player_id:
             print("Your Turn")
-            self.ask_for_move()
+            self.can_move = True
+            if self.interactive:
+                self.print_prompt()
+            else:
+                self.ask_for_move()
         else:
             print(f"Waiting for {self.active_player}...")
 
+    @staticmethod
+    def print_prompt():
+        print("Choose an empty cell (1-9), or q to quit: ", end="", flush=True)
+
     def ask_for_move(self):
-        while not self.done:
-            try:
-                answer = input(
-                    "Choose an empty cell (1-9), or q to quit: "
-                ).strip()
-            except EOFError:
-                answer = "q"
-            if answer.lower() in ("q", "quit"):
+        while self.can_move:
+            if not self.interactive:
+                self.print_prompt()
+            line = sys.stdin.readline()
+            answer = line.strip()
+            if not line or answer.lower() in ("q", "quit"):
                 self.disconnect()
                 self.done = True
-                return
-            try:
-                cell = int(answer)
-            except ValueError:
-                print("Please enter a number from 1 to 9.")
-                continue
-            if not 1 <= cell <= 9:
-                print("Please enter a number from 1 to 9.")
-                continue
-            if self.board[cell - 1] is not None:
-                print("That cell is already occupied.")
-                continue
-            self.send(
-                {
-                    "version": 1,
-                    "msg_type": "MOVE",
-                    "game_id": self.game_id,
-                    "player_id": self.player_id,
-                    "payload": {"cell": cell},
-                    "timestamp": unix_time(),
-                }
-            )
-            return
+                break
+            if self.try_move(answer):
+                self.can_move = False
+            elif self.interactive:
+                self.print_prompt()
+                break
+
+    def try_move(self, answer):
+        try:
+            cell = int(answer)
+        except ValueError:
+            cell = 0
+        if not 1 <= cell <= 9:
+            print("Please enter a number from 1 to 9.")
+            return False
+        if self.board[cell - 1] is not None:
+            print("That cell is already occupied.")
+            return False
+        self.send(
+            {
+                "version": 1,
+                "msg_type": "MOVE",
+                "game_id": self.game_id,
+                "player_id": self.player_id,
+                "payload": {"cell": cell},
+                "timestamp": unix_time(),
+            }
+        )
+        return True
 
     def disconnect(self):
         if self.sock is None or self.game_id is None or self.player_id is None:
@@ -224,11 +274,16 @@ class GameClient:
         else:
             print(f"Game over: {data['winner']} wins ({data['reason']})")
 
+        self.show_scores(data.get("leaderboard", []))
+
+    @staticmethod
+    def show_scores(rows):
         print("\nScore summary:")
         print("Rank  Player               W  L  D  F  Games")
-        for row in data.get("leaderboard", []):
+        for row in rows:
+            rank = row.get("rank", "-")
             print(
-                f"{row['rank']:>4}  {row['alias']:<20} "
+                f"{rank:>4}  {row['alias']:<20} "
                 f"{row['wins']:>2} {row['losses']:>2} "
                 f"{row['draws']:>2} {row['forfeits']:>2} "
                 f"{row['games_played']:>6}"
@@ -274,10 +329,11 @@ def main(argv=None):
         client.connect()
         client.play()
     except KeyboardInterrupt:
-        print("\nLeaving the game...")
-        client.disconnect()
-    except (ConnectionError, OSError, TimeoutError) as error:
+        print("\nDisconnected. Run the same command with the same name to rejoin.")
+    except OSError as error:
         print(f"[ERROR] Network connection failed: {error}")
+        if client.game_id:
+            print("Run the same command with the same name to rejoin.")
         return 1
     finally:
         client.close()
