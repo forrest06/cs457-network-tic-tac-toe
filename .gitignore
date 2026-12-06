@@ -33,6 +33,7 @@ tmp/
 *.pcapng
 captures/
 !/sprint_4_dns_lookup.pcap
+!/sprint_5_degraded_network.pcap
 
 # IDE and editor state
 .idea/
